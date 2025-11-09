@@ -1,0 +1,151 @@
+{
+  "name": "cpababa",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "sqlite3": "^5.1.6",
+    "body-parser": "^1.20.2",
+    "jsonwebtoken": "^9.0.0"
+  }
+}
+const express = require("express");
+const sqlite3 = require("sqlite3").verbose();
+const jwt = require("jsonwebtoken");
+const bodyParser = require("body-parser");
+const app = express();
+const PORT = 3000;
+
+app.use(bodyParser.json());
+app.use(express.static("public"));
+app.use("/admin", express.static("admin"));
+
+const db = new sqlite3.Database("./db.sqlite");
+
+// --- Tables ---
+db.serialize(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT,
+    password TEXT,
+    role TEXT DEFAULT 'user'
+  )`);
+
+  db.run(`CREATE TABLE IF NOT EXISTS offers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT,
+    payout REAL
+  )`);
+
+  db.run(`CREATE TABLE IF NOT EXISTS clicks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    offer_id INTEGER,
+    ip TEXT,
+    country TEXT,
+    converted INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )`);
+});
+
+// --- Auth ---
+const SECRET="cpababa_secret";
+function auth(req,res,next){
+  const token=req.headers["authorization"]?.split(" ")[1];
+  if(!token) return res.status(401).json({message:"No token"});
+  jwt.verify(token,SECRET,(err,user)=>{
+    if(err) return res.status(403).json({message:"Invalid token"});
+    req.user=user;
+    next();
+  });
+}
+
+// --- Registration ---
+app.post("/register",(req,res)=>{
+  const {username,password,role}=req.body;
+  if(!username||!password||!role) return res.status(400).json({message:"Missing fields"});
+  if(!["admin","user"].includes(role)) return res.status(400).json({message:"Invalid role"});
+  db.get("SELECT * FROM users WHERE username=?",[username],(err,row)=>{
+    if(row) return res.status(400).json({message:"Username exists"});
+    db.run("INSERT INTO users(username,password,role) VALUES(?,?,?)",[username,password,role],function(err){
+      if(err) return res.status(500).json({message:"DB error"});
+      res.json({message:"User created",id:this.lastID});
+    });
+  });
+});
+
+// --- Login ---
+app.post("/login",(req,res)=>{
+  const {username,password}=req.body;
+  db.get("SELECT * FROM users WHERE username=? AND password=?",[username,password],(err,row)=>{
+    if(!row) return res.status(401).json({message:"Invalid"});
+    const token=jwt.sign({id:row.id,role:row.role,username:row.username},SECRET);
+    res.json({token});
+  });
+});
+
+// --- Demo setup ---
+app.get("/demo/setup",(req,res)=>{
+  const offers=[{title:"Offer 1",payout:5},{title:"Offer 2",payout:8},{title:"Offer 3",payout:3},{title:"Offer 4",payout:10},{title:"Offer 5",payout:7}];
+  offers.forEach(o=>db.get("SELECT * FROM offers WHERE title=?",[o.title],(err,row)=>{if(!row) db.run("INSERT INTO offers(title,payout) VALUES(?,?)",[o.title,o.payout]);}));
+  const users=[{username:"alice",password:"1234",role:"user"},{username:"bob",password:"1234",role:"user"},{username:"charlie",password:"1234",role:"user"},{username:"admin",password:"admin",role:"admin"}];
+  users.forEach(u=>db.get("SELECT * FROM users WHERE username=?",[u.username],(err,row)=>{if(!row) db.run("INSERT INTO users(username,password,role) VALUES(?,?,?)",[u.username,u.password,u.role]);}));
+  db.all("SELECT id FROM users WHERE role='user'",[],(err,userRows)=>{
+    db.all("SELECT id FROM offers",[],(err2,offerRows)=>{
+      const countries=["US","GB","CA","AU","IN","FR","DE"];
+      for(let i=0;i<200;i++){
+        const user=userRows[Math.floor(Math.random()*userRows.length)].id;
+        const offer=offerRows[Math.floor(Math.random()*offerRows.length)].id;
+        const ip=`192.168.${Math.floor(Math.random()*255)}.${Math.floor(Math.random()*255)}`;
+        const country=countries[Math.floor(Math.random()*countries.length)];
+        const converted=Math.random()<0.3?1:0;
+        const daysAgo=Math.floor(Math.random()*7);
+        db.run("INSERT INTO clicks(user_id,offer_id,ip,country,converted,created_at) VALUES(?,?,?,?,?,datetime('now','-"+daysAgo+" day'))",[user,offer,ip,country,converted]);
+      }
+      res.send("Demo data setup completed! ✅");
+    });
+  });
+});
+
+// --- Publisher analytics ---
+app.get("/user/time-stats", auth,(req,res)=>{
+  const range=req.query.range||"day";
+  const groupBy=range==="hour"?"strftime('%Y-%m-%d %H:00', created_at)":"strftime('%Y-%m-%d', created_at)";
+  db.all(`SELECT ${groupBy} AS period,COUNT(*) AS clicks,SUM(CASE WHEN converted=1 THEN 1 ELSE 0 END) AS leads
+          FROM clicks WHERE user_id=? GROUP BY period ORDER BY period ASC`,[req.user.id],(err,rows)=>res.json(rows));
+});
+
+app.get("/user/offer-stats", auth,(req,res)=>{
+  db.all(`SELECT o.title,o.id AS offer_id,COUNT(c.id) AS clicks,
+                 SUM(CASE WHEN c.converted=1 THEN 1 ELSE 0 END) AS leads,
+                 IFNULL(SUM(CASE WHEN c.converted=1 THEN o.payout ELSE 0 END),0) AS revenue
+          FROM offers o LEFT JOIN clicks c ON c.offer_id=o.id AND c.user_id=?
+          GROUP BY o.id ORDER BY revenue DESC`,[req.user.id],(err,rows)=>res.json(rows));
+});
+
+// --- Admin analytics ---
+app.get("/admin/overview", auth,(req,res)=>{
+  if(req.user.role!=="admin") return res.status(403).json({message:"Admins only"});
+  db.get(`SELECT (SELECT COUNT(*) FROM clicks) AS total_clicks,
+                 (SELECT COUNT(*) FROM clicks WHERE converted=1) AS total_leads,
+                 IFNULL(SUM(o.payout * CASE WHEN c.converted=1 THEN 1 ELSE 0 END),0) AS total_revenue
+          FROM offers o LEFT JOIN clicks c ON o.id=c.offer_id`, [], (err, totals)=>{
+    db.all(`SELECT u.username, COUNT(c.id) AS clicks,
+                   SUM(CASE WHEN c.converted=1 THEN 1 ELSE 0 END) AS leads,
+                   IFNULL(SUM(CASE WHEN c.converted=1 THEN o.payout ELSE 0 END),0) AS revenue
+            FROM users u LEFT JOIN clicks c ON u.id=c.user_id
+            LEFT JOIN offers o ON c.offer_id=o.id
+            GROUP BY u.id ORDER BY revenue DESC LIMIT 10`, [], (err2, users)=>{
+      db.all(`SELECT country, COUNT(id) AS clicks FROM clicks GROUP BY country ORDER BY clicks DESC LIMIT 10`, [], (err3, geos)=>{
+        res.json({totals, users, geos});
+      });
+    });
+  });
+});
+
+// --- Other admin/publisher routes omitted for brevity (same as previously provided) ---
+
+app.listen(PORT,()=>console.log(`CPA BABA server running on ${PORT}`));
